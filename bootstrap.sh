@@ -102,6 +102,18 @@ build() {
   done < "$ROOT/sources.txt"
 }
 
+verify_pc() {
+  local pc_dir actual
+  pc_dir="$(pkg-config --variable=pcfiledir gazebo)" || die "Gazebo pkg-config metadata missing"
+  actual="$(pkg-config --variable=prefix gazebo)" || die "Gazebo pkg-config dependencies missing"
+  [[ "$pc_dir" = /* && "$actual" = /* ]] || die "Absolute pkg-config paths required"
+  [[ "$(realpath -e -- "$pc_dir/gazebo.pc")" = "$PREFIX/$LIBDIR/pkgconfig/gazebo.pc" ]] ||
+    die "Unexpected pkg-config file"
+  # Gazebo uses a relocatable prefix relative to the .pc directory.
+  [[ "$(realpath -e -- "$actual")" = "$PREFIX" ]] || die "Unexpected pkg-config prefix"
+  [[ "$(pkg-config --modversion gazebo)" = "$VERSION" ]] || die "Unexpected pkg-config version"
+}
+
 smoke() {
   local reported status=0
   [[ -x "$PREFIX/bin/gzserver" && -x "$PREFIX/bin/gz" ]] || die "Server tools missing"
@@ -111,8 +123,7 @@ smoke() {
   reported="$(timeout 20 "$PREFIX/bin/gzserver" --version 2>&1)" || status=$?
   (( status == 0 || status == 255 )) || die "gzserver version query failed"
   [[ "$reported" == *"version $VERSION"* ]] || die "Incorrect Gazebo version"
-  [[ "$(pkg-config --variable=prefix gazebo)" == "$PREFIX" ]] || die "Unexpected pkg-config prefix"
-  [[ "$(pkg-config --modversion gazebo)" == "$VERSION" ]] || die "Unexpected pkg-config version"
+  verify_pc
 }
 
 main() {
@@ -129,7 +140,11 @@ main() {
     verify) python3 -IB "$LOCK" verify ;;
     build) build; smoke ;;
     smoke) smoke ;;
-    headless) python3 -IB "$ROOT/tools/headless.py" --prefix "$PREFIX" ;;
+    headless)
+      python3 -IB -c 'import os, sys; sys.exit(0 if len(os.sched_getaffinity(0)) >= 2 else 1)' ||
+        die "The headless transport check requires at least two available CPUs"
+      python3 -IB "$ROOT/tools/headless.py" --prefix "$PREFIX"
+      ;;
     *) die "Unknown action" ;;
   esac
 }

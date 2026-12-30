@@ -5,12 +5,33 @@ on:
   push:
     branches: [noble-gz11]
   workflow_dispatch:
+    inputs:
+      source_commit:
+        description: Approved source commit
+        type: string
+        required: true
 permissions:
   contents: read
 jobs:
   check:
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     steps:
+      - name: Validate manual build request
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          SOURCE_COMMIT: ${{ inputs.source_commit }}
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REPOSITORY" = XGroundControl/xgc-gazebo
+          test "$GITHUB_REPOSITORY_ID" = 1517569029
+          test "$GITHUB_REF" = refs/heads/noble-gz11
+          test "$GITHUB_ACTOR_ID" = 375188592
+          test "$GITHUB_ACTOR" = 'xgroundcontrol-releases[bot]'
+          test "$GITHUB_TRIGGERING_ACTOR" = "$GITHUB_ACTOR"
+          test "$GITHUB_RUN_ATTEMPT" = 1
+          test "$SOURCE_COMMIT" = "$GITHUB_SHA"
+          test "$GITHUB_WORKFLOW_SHA" = "$GITHUB_SHA"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
@@ -20,9 +41,89 @@ jobs:
           bash -n env.bash
           dash -n prefix.sh
           python3 -IB tests/check.py
-      - name: Verify archives and license inventory
-        if: github.event_name == 'workflow_dispatch'
+  native:
+    needs: check
+    if: github.event_name == 'workflow_dispatch' && github.actor_id == '375188592' && github.ref == 'refs/heads/noble-gz11' && github.run_attempt == '1'
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {arch: amd64, machine: x86_64, runner: ubuntu-24.04}
+          - {arch: arm64, machine: aarch64, runner: ubuntu-24.04-arm}
+    name: Noble build and headless test (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+          submodules: false
+          lfs: false
+      - name: Verify the reviewed source and native host
+        env:
+          EXPECTED_ARCH: ${{ matrix.arch }}
+          EXPECTED_MACHINE: ${{ matrix.machine }}
+          SOURCE_COMMIT: ${{ inputs.source_commit }}
         run: |
-          ./bootstrap.sh fetch
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$SOURCE_COMMIT" = "$GITHUB_SHA"
+          test "$(git rev-list --parents -1 HEAD)" = "$GITHUB_SHA 5e17b56471cffd204a85ddd1e687280cc79c93f1"
+          test "$(git rev-parse "HEAD^1^{tree}")" = e6740f4e2d7fae3f5a0132ff8966bb72ffad5c8c
+          git diff --exit-code HEAD^1 HEAD -- LICENSE NOTICE sources.txt sources.lock.json assets.lock.json apt-host.txt VERSION
+          . /etc/os-release
+          test "$ID" = ubuntu && test "$VERSION_ID" = 24.04 || exit 1
+          test "$(dpkg --print-architecture)" = "$EXPECTED_ARCH"
+          test "$(uname -m)" = "$EXPECTED_MACHINE"
+          test "$(dpkg-architecture -qDEB_BUILD_ARCH)" = "$EXPECTED_ARCH"
+          test "$(id -u)" -ne 0
+          for program in ip setpriv unshare timeout sudo; do command -v "$program"; done
+          sudo -n unshare --net --pid --fork --mount-proc /bin/true
+          free_mib=$(df -Pm "$RUNNER_TEMP" | awk 'END{print $4}')
+          mem_mib=$(awk '/^MemAvailable:/{print int($2/1024)}' /proc/meminfo)
+          echo "arch=$EXPECTED_ARCH cpus=$(nproc) disk_mib=$free_mib memory_mib=$mem_mib"
+          test "$(nproc)" -ge 2
+          test "$free_mib" -ge 10240
+          test "$mem_mib" -ge 6144
+          work="$(mktemp -d "$RUNNER_TEMP/gazebo.XXXXXXXX")"
+          git archive --format=tar "$SOURCE_COMMIT" | tar -xf - -C "$work"
+          echo "SOURCE_ROOT=$work" >> "$GITHUB_ENV"
+      - name: Install system libraries and verify the nine source archives
+        run: |
+          set -euo pipefail
+          cd "$SOURCE_ROOT"
+          timeout 12m ./bootstrap.sh deps
+          timeout 12m ./bootstrap.sh fetch
           ./bootstrap.sh verify
           python3 -IB tests/check.py --with-inputs
+          test "$(find gazebo/cache -name '*.tar.gz' -type f | wc -l)" = 9
+          test "$(df -Pm . | awk 'END{print $4}')" -ge 8192
+          du -sm gazebo/cache gazebo/src
+      - name: Build and run the server offline
+        run: |
+          set -euo pipefail
+          cd "$SOURCE_ROOT"
+          mkdir -m700 home
+          sudo -n unshare --net --pid --fork --mount-proc /bin/bash -euo pipefail -c '
+            ip link set lo up
+            exec setpriv --reuid="$1" --regid="$2" --clear-groups --no-new-privs \
+              env -i PATH=/usr/bin:/bin LANG=C.UTF-8 HOME="$PWD/home" GAZEBO_BUILD_JOBS=2 \
+              /bin/bash -euo pipefail -s
+          ' offline "$(id -u)" "$(id -g)" <<'NATIVE'
+          test "$(id -u)" -ne 0
+          test "$(ip -o link show | wc -l)" -eq 1
+          ip -o link show lo up | grep -q 'lo:'
+          ./bootstrap.sh verify
+          started=$SECONDS
+          if ! timeout -k 30s 260m ./bootstrap.sh build >home/build.log 2>&1; then
+            echo "Build failed. Last compiler diagnostics"
+            grep -Ei 'CMake Error|fatal error:|error:|Killed|No space left' home/build.log | tail -10 || true
+            df -Pm .
+            exit 1
+          fi
+          echo "build_seconds=$((SECONDS-started))"
+          du -sm gazebo/build.* gazebo/usr
+          ./bootstrap.sh smoke
+          timeout -k 10s 3m ./bootstrap.sh headless
+          NATIVE

@@ -19,6 +19,44 @@ REAL = '--with-inputs' in sys.argv
 
 
 class Metadata(unittest.TestCase):
+    @unittest.skipUnless(sys.platform == "linux", "Linux CPU affinity")
+    def test_single_cpu_refused_before_server_start(self):
+        import os
+        cpu = min(os.sched_getaffinity(0))
+        result = subprocess.run(["taskset", "-c", str(cpu), "./bootstrap.sh", "headless"],
+                                cwd=ROOT, capture_output=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(b"at least two available CPUs", result.stderr)
+
+    def test_relocatable_prefix(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            prefix = Path(tmp).resolve() / "valid"
+            pc = prefix / "lib/native/pkgconfig"
+            alt = prefix.parent / "foreign"
+            pc.mkdir(parents=True)
+            alt.mkdir()
+            def write(folder, value):
+                (folder / "gazebo.pc").write_text(
+                    "prefix=" + value + "\nName: gazebo\nDescription: Test path\nVersion: 11.15.1\n")
+
+            def check(folder):
+                return subprocess.run(
+                    ["bash", "-eu", "-c", 'source ./bootstrap.sh; LIBDIR=lib/native; verify_pc'],
+                    cwd=ROOT, env={"PATH": "/usr/bin:/bin", "PKG_CONFIG_LIBDIR": str(folder),
+                                   "XGC_GAZEBO_PREFIX": str(prefix)}, capture_output=True)
+
+            write(pc, "${pcfiledir}/../../../")
+            self.assertEqual(check(pc).returncode, 0)
+            write(pc, str(prefix))
+            self.assertEqual(check(pc).returncode, 0)
+            write(pc, str(alt))
+            self.assertNotEqual(check(pc).returncode, 0)
+            write(alt, str(prefix))
+            self.assertNotEqual(check(alt).returncode, 0)
+            (pc / "gazebo.pc").unlink()
+            (pc / "gazebo.pc").symlink_to(alt / "gazebo.pc")
+            self.assertNotEqual(check(pc).returncode, 0)
+
     def test_lock(self):
         doc = source.lock()
         self.assertEqual(len(doc['components']), 9)
