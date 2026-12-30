@@ -1,0 +1,15 @@
+Gazebo Classic build tools for Ubuntu 24.04
+
+The build and validation tools in this repository use the XGC
+Noncommercial Research and Education License 1.0. See LICENSE.
+
+Gazebo Classic, SDFormat, Ignition and their dependencies retain their
+upstream terms. sources.lock.json lists their repositories, revisions
+and notices. The build collects license texts from the verified source
+trees. No third-party source archive is included here.
+
+The headless package substitutes the system DejaVu Sans font for the
+Ogre Console and Arial resource names. Glyphs and metrics differ.
+It requires fonts-dejavu-core. It includes only the empty world, sun,
+ground plane and supporting resources. Other examples and GUI assets
+are omitted. No downloaded models are included.
